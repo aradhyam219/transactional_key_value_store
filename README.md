@@ -20,6 +20,30 @@ The same problem appears wherever independent parts of an AI application update 
 
 This store coordinates goroutines sharing one `Store` in one process. It suits local agents, simulations, and tests of those coordination rules. A budget shared across service replicas needs a shared transactional backend. Reservations that must survive a restart need durable storage. The examples above describe application logic built on the store. The store itself has no model or provider dependency.
 
+## How a transaction works
+
+Both the Go API and the shell use [Store.Update](store.go). The write lock covers the entire decision, from the first read through commit or rollback.
+
+```mermaid
+flowchart TD
+    A["Go application"] --> U["Store.Update"]
+    B["CLI<br/>BEGIN"] --> U
+    U --> L["Acquire the write lock<br/>and sample the clock"]
+    L --> T["Run the callback<br/>with a private transaction"]
+    T -->|Get| R["Read staged changes first,<br/>then committed entries"]
+    T -->|Set or SetTTL| W["Stage a value<br/>and its optional deadline"]
+    T -->|Delete| D["Stage a deletion"]
+    R --> F["Callback finishes"]
+    W --> F
+    D --> F
+    F -->|Returns nil| C["Commit all changes<br/>to the shared map"]
+    F -->|Returns an error or panics| X["Discard all<br/>staged changes"]
+    C --> E["Invalidate the transaction<br/>and release the lock"]
+    X --> E
+```
+
+The callback can mix reads and writes in any order. If it stages a deletion, a later read of that key sees it as missing. All expiration checks use the time sampled at the start.
+
 ## Try it
 
 Use Go 1.25 or later. The library and both commands use only the standard library.
@@ -100,9 +124,7 @@ Expired entries read as missing. Call `store.PurgeExpired()` to reclaim them and
 
 ### Design
 
-The design starts with a rule that is easy to test. Every committed update should have the same effect as if the updates ran one at a time. [Store.Update](store.go) takes the write lock before the callback reads any keys. It stages changes in a private map, so a read checks the transaction’s changes first and falls back to the committed map. A staged deletion hides the old value. On success, the store applies the changes before releasing the lock. On error or panic, it discards the map.
-
-This gives a simple baseline for evaluating more concurrent designs. The tests check which outcomes are legal, and the benchmark measures how long clients wait when updates compete.
+The design targets serializable updates. The outcome of overlapping transactions must match some order in which they ran one at a time. The tests check this rule two ways. The spending test counts which requests succeed, and the transfer test checks what other transactions can observe during a series of commits. The benchmark measures the cost of serializing writers, even when they touch different keys.
 
 ### Correctness under contention
 

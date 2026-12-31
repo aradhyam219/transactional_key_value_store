@@ -1,6 +1,24 @@
 # Transactional key-value store
 
-An embedded, in-memory Go store for string keys and values. A transaction can check a balance and spend credits in one atomic operation. If two clients each try to spend 8 from a balance of 10, exactly one succeeds and the balance ends at 2.
+An embedded, in-memory Go store for string keys and values. Use a transaction to read several keys, make a decision, and apply the resulting changes together.
+
+## Why transactions matter in modern AI systems
+
+Imagine an AI agent that can run several tool calls in parallel. It has **10 inference credits left**, and two tasks each need to reserve 8 before calling a model. If both tasks read the balance before either writes, both can decide to proceed. Each writes back 2. The store shows 2 credits left even though the agent authorized 16.
+
+Making each read and write thread-safe still leaves a gap between checking the budget and reserving it. The [Go example](#use-it-in-go) puts both steps inside one `Update`. The first task reserves 8 and commits. The second sees 2 and returns an error before it calls the model.
+
+The same problem appears wherever independent parts of an AI application update shared state.
+
+| Workflow | What can go wrong | What belongs in one transaction |
+| --- | --- | --- |
+| Parallel tool calls | Two results arrive together and one overwrites the other. | Store each result under its call ID and update the session’s list of completed calls. |
+| Retried requests | A retry reserves credits twice for the same request. | Check the request ID, record the reservation, and deduct credits only if the ID is new. |
+| Multi-step agents | Two workers both pick up the same pending step. | Check that the step is pending, record its owner, and mark it running. |
+
+**Where the transaction ends matters.** Reserve credits in a short transaction, call the model after releasing the lock, then record the outcome in a second transaction. If the network times out, the provider may still have processed the request. Reconcile the reservation against the provider’s record before retrying or refunding it. A local rollback cannot undo an external call.
+
+This store coordinates goroutines sharing one `Store` in one process. It suits local agents, simulations, and tests of those coordination rules. A budget shared across service replicas needs a shared transactional backend. Reservations that must survive a restart need durable storage. The examples above describe application logic built on the store. The store itself has no model or provider dependency.
 
 ## Try it
 
@@ -78,7 +96,26 @@ Each transaction samples the clock once at its start. A key due at that instant 
 
 Expired entries read as missing. Call `store.PurgeExpired()` to reclaim them and get the number removed. This scans all keys under the write lock. Applications choose when to run it. Tests use `NewWithClock` to advance time deterministically.
 
-## Verify
+## Methodology
+
+### Design
+
+The design starts with a rule that is easy to test. Every committed update should have the same effect as if the updates ran one at a time. [Store.Update](store.go) takes the write lock before the callback reads any keys. It stages changes in a private map, so a read checks the transaction’s changes first and falls back to the committed map. A staged deletion hides the old value. On success, the store applies the changes before releasing the lock. On error or panic, it discards the map.
+
+This gives a simple baseline for evaluating more concurrent designs. The tests check which outcomes are legal, and the benchmark measures how long clients wait when updates compete.
+
+### Correctness under contention
+
+The [transaction tests](transaction_test.go) start competing goroutines behind a shared channel. Closing the channel lets them run together. The assertions check the result regardless of which goroutine runs first.
+
+| Experiment | Expected result |
+| --- | --- |
+| Release 16 clients to spend 8 from a balance of 10. Repeat 10 times. | Exactly one succeeds per round, every other client reports insufficient funds, and the final balance is 2. Checking the success count catches double spending even if the balance looks correct. |
+| Start two accounts at 500 each. Eight writers each transfer one credit 50 times from A to B while two observers each take 100 transactional snapshots. | Every snapshot totals 1,000. The final balances are 100 and 900. Checking both balances catches a transfer that silently did nothing. |
+| Stage changes, then return an error or panic. | The original values remain visible, new keys stay absent, and subsequent operations can acquire the lock. |
+| Check a key at its exact deadline. In a separate test, advance the clock inside an update before setting a short TTL. | The first key is absent at its deadline. The second is visible inside the transaction and expired by the next read after commit. Both tests use an injected clock. |
+
+Run the checks from the repository root.
 
 ```sh
 go test ./...
@@ -88,14 +125,20 @@ go vet ./...
 
 The race detector needs a supported platform and a C compiler. It detects unsynchronized memory access. The competing-spend and transfer tests also check for logical errors that can occur even when every individual access is protected by a lock.
 
-## Benchmark
+### Benchmark methodology
 
-Each operation reads a decimal string, increments it, and writes it back inside one transaction. Clients start together and issue the next update as soon as the previous one returns. The command checks every final counter before printing results. Use one shared counter to exercise contention and one counter per client to see what the global lock costs even when keys differ.
+The [benchmark](cmd/bench/main.go) holds total work fixed at 500,000 updates per scenario in the command below. Each update reads a decimal counter, increments it, and writes it back inside one transaction. Clients start together and issue the next update as soon as the previous one returns. The command checks every final counter before printing results.
+
+Compare one client with eight to measure the effect of contention. Repeat with a separate key for each client to see whether independent updates scale better. These measurements cover local state management. Model inference, network calls, and disk I/O are outside the timed workload.
 
 ```sh
 go build -o ./bench ./cmd/bench
 GOMAXPROCS=2 ./bench -ops 500000 -clients 8
 ```
+
+Run the second command three times and take the median of each metric for each row. Throughput uses wall time from releasing the clients to their completion. Latency includes lock wait and the callback. The command keeps one duration per operation and sorts the samples after timing. Percentiles use the nearest rank.
+
+## Benchmark results
 
 The single-client rows provide a baseline. These are the medians of three runs for each metric on Linux amd64, Go 1.27.5, with a two-CPU quota on an Intel Xeon Platinum 8573C. Timings depend on scheduling and machine load.
 
@@ -106,6 +149,6 @@ The single-client rows provide a baseline. These are the medians of three runs f
 | Per client | 1 | 805,812 | 312 ns | 827 ns | 2,154 ns |
 | Per client | 8 | 658,367 | 364 ns | 1,048 ns | 5,454 ns |
 
-Throughput uses wall time from releasing the clients to their completion. Latency includes lock wait and the callback. The command keeps one duration per operation and sorts the samples after timing. Percentiles use the nearest rank. With one client both key layouts exercise one counter, so the spread between those rows illustrates run-to-run noise.
+With one client both key layouts exercise one counter, so the spread between those rows illustrates run-to-run noise.
 
 Eight clients increased p99 latency in both workloads. Even independent keys share one write lock. This keeps the isolation rule simple and makes multi-key updates atomic, at the cost of serializing unrelated writes. Ordinary reads can run in parallel. A transaction stores only its changed keys, so committing takes work proportional to the number of distinct keys it touched with writes or deletes.
